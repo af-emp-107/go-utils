@@ -26,6 +26,12 @@ type ClientOptions struct {
 
 	// Dual write (single-Redis Phase 2). nil = off. Writes are replayed async on the secondary; reads stay on primary.
 	DualWrite *DualWriteConfig
+
+	// Sentinel mode (Redis HA). Empty SentinelAddrs = direct mode (Host:Port), same as before.
+	// In sentinel mode Host/Port are ignored; Password/DB apply to the master.
+	SentinelAddrs    []string // "h1:26379","h2:26379",...
+	SentinelMaster   string   // default "mymaster"
+	SentinelPassword string   // optional, only for sentinel processes
 }
 
 var dummyHashMap = make(map[string]string)
@@ -38,7 +44,7 @@ type Client struct {
 
 // Clientv2 struct holds pool connection to redis using radix dep
 type Clientv2 struct {
-	pool *radix.Pool
+	pool radix.Client // *radix.Pool (direct) or *radix.Sentinel (HA); nil if connect failed
 	dw   *dualWriter
 }
 
@@ -48,16 +54,34 @@ func NewClient(opts *ClientOptions) *Client {
 	if opts.PoolSize > 0 {
 		poolSize = opts.PoolSize
 	}
-	redisClient := redis.NewClient(&redis.Options{
-		Addr:            opts.Host + ":" + opts.Port,
-		Password:        opts.Password,
-		DB:              opts.DB,
-		MaxRetries:      opts.MaxRetries,
-		MinRetryBackoff: opts.MinRetryBackOff,
-		MaxRetryBackoff: opts.MaxRetryBackOff,
-		WriteTimeout:    opts.WriteTimeout,
-		PoolSize:        poolSize,
-	})
+	var redisClient *redis.Client
+	if len(opts.SentinelAddrs) > 0 {
+		// go-redis FailoverClient: asks Sentinel for the master, re-resolves on connection error and on
+		// READONLY (old master demoted), and subscribes to +switch-master.
+		redisClient = redis.NewFailoverClient(&redis.FailoverOptions{
+			MasterName:       sentinelMaster(opts),
+			SentinelAddrs:    opts.SentinelAddrs,
+			SentinelPassword: opts.SentinelPassword,
+			Password:         opts.Password,
+			DB:               opts.DB,
+			MaxRetries:       opts.MaxRetries,
+			MinRetryBackoff:  opts.MinRetryBackOff,
+			MaxRetryBackoff:  opts.MaxRetryBackOff,
+			WriteTimeout:     opts.WriteTimeout,
+			PoolSize:         poolSize,
+		})
+	} else {
+		redisClient = redis.NewClient(&redis.Options{
+			Addr:            opts.Host + ":" + opts.Port,
+			Password:        opts.Password,
+			DB:              opts.DB,
+			MaxRetries:      opts.MaxRetries,
+			MinRetryBackoff: opts.MinRetryBackOff,
+			MaxRetryBackoff: opts.MaxRetryBackOff,
+			WriteTimeout:    opts.WriteTimeout,
+			PoolSize:        poolSize,
+		})
+	}
 	var client = &Client{conn: redisClient}
 	if dw := newDualWriter(opts.DualWrite); dw != nil {
 		client.dw = dw
@@ -81,9 +105,37 @@ func NewV2Client(opts *ClientOptions) *Clientv2 {
 		poolSize = 15
 	}
 
-	rclient, _ := radix.NewPool("tcp", opts.Host+":"+opts.Port, poolSize, radix.PoolConnFunc(customConnFunc))
+	if len(opts.SentinelAddrs) > 0 {
+		sc, err := radix.NewSentinel(sentinelMaster(opts), opts.SentinelAddrs,
+			radix.SentinelPoolFunc(func(network, addr string) (radix.Client, error) {
+				return radix.NewPool(network, addr, poolSize, radix.PoolConnFunc(customConnFunc))
+			}),
+			radix.SentinelConnFunc(func(network, addr string) (radix.Conn, error) {
+				dopts := []radix.DialOpt{radix.DialTimeout(opts.WriteTimeout)}
+				if opts.SentinelPassword != "" {
+					dopts = append(dopts, radix.DialAuthPass(opts.SentinelPassword))
+				}
+				return radix.Dial(network, addr, dopts...)
+			}))
+		if err != nil {
+			// same as direct failure: nil pool => all methods become no-ops
+			return &Clientv2{dw: newDualWriter(opts.DualWrite)}
+		}
+		return &Clientv2{pool: sc, dw: newDualWriter(opts.DualWrite)}
+	}
+	rclient, err := radix.NewPool("tcp", opts.Host+":"+opts.Port, poolSize, radix.PoolConnFunc(customConnFunc))
+	if err != nil {
+		return &Clientv2{dw: newDualWriter(opts.DualWrite)}
+	}
 	var client = &Clientv2{pool: rclient, dw: newDualWriter(opts.DualWrite)}
 	return client
+}
+
+func sentinelMaster(opts *ClientOptions) string {
+	if opts.SentinelMaster != "" {
+		return opts.SentinelMaster
+	}
+	return "mymaster"
 }
 
 // GetConn returns a pointer to the underlying redis library

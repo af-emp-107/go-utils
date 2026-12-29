@@ -6,27 +6,50 @@ import (
 	"strings"
 )
 
-// ApplyEnv overlays the Redis single-instance Phase 2 settings from env onto opts. prefix is the client role,
-// e.g. "REDIS_PRIMARY", "REDIS_CAP", "REDIS_STATS_V2". No Sentinel: Phase 2 only moves data into one Redis.
+// ApplyEnv overlays Redis HA settings from env onto opts. prefix is the client role, e.g. "REDIS_SHARD_3",
+// "REDIS_PRIMARY", "REDIS_CACHE_1". Nothing set = opts untouched = today's direct behaviour.
 //
-//	<P>_DUALWRITE_URL       redis://:pass@cl1-host:6379   (empty = dual write off, today's behaviour)
-//	<P>_DUALWRITE_DB        target DB on cl1 (staging 11/12/13 for shard-3 DB 1/6/8, DB 2 for redis-1)
-//	<P>_DUALWRITE_PASSWORD  optional, overrides the URL password
+//	<P>_SENTINELS          h1:26379,h2:26379,h3:26379  (empty/unset = direct mode, Host/Port of opts)
+//	<P>_SENTINEL_MASTER    master name (default "mymaster")
+//	<P>_SENTINEL_PASSWORD  optional password for the sentinel processes (NOT the Redis password)
+//	<P>_DB                 optional DB number override (cl1: counters 1, redis-1 data 2, cache 3, ...)
+//	<P>_DUALWRITE_URL / _DUALWRITE_DB / _DUALWRITE_PASSWORD   (Phase 2, optional, off by default)
 //
-// Every write command done on the primary is also sent (async, best effort, never fails the request) to the
-// secondary; reads are never mirrored. If no env is set opts is returned untouched.
+// Host/Port/Password stay whatever the caller already put in opts (old env/URL): in Sentinel mode Host/Port are
+// ignored, Password/DB apply to whichever node is master. Rollback = unset <P>_SENTINELS.
 func ApplyEnv(prefix string, opts *ClientOptions) *ClientOptions {
 	if opts == nil {
 		opts = &ClientOptions{}
 	}
-	url := strings.TrimSpace(os.Getenv(prefix + "_DUALWRITE_URL"))
-	if url == "" {
-		return opts
+	if v := os.Getenv(prefix + "_SENTINELS"); strings.TrimSpace(v) != "" {
+		opts.SentinelAddrs = splitCSV(v)
+		opts.SentinelMaster = strings.TrimSpace(os.Getenv(prefix + "_SENTINEL_MASTER"))
+		opts.SentinelPassword = os.Getenv(prefix + "_SENTINEL_PASSWORD")
 	}
-	dw := &DualWriteConfig{URL: url, Password: os.Getenv(prefix + "_DUALWRITE_PASSWORD")}
-	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(prefix + "_DUALWRITE_DB"))); err == nil && n >= 0 {
-		dw.DB = n
+	if v := strings.TrimSpace(os.Getenv(prefix + "_DB")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			opts.DB = n
+		}
 	}
-	opts.DualWrite = dw
+	if url := strings.TrimSpace(os.Getenv(prefix + "_DUALWRITE_URL")); url != "" {
+		dw := &DualWriteConfig{URL: url, Password: os.Getenv(prefix + "_DUALWRITE_PASSWORD")}
+		if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(prefix + "_DUALWRITE_DB"))); err == nil && n >= 0 {
+			dw.DB = n
+		}
+		opts.DualWrite = dw
+	}
 	return opts
+}
+
+// SplitCSV is exported for consumers that parse their own "<P>_SENTINELS" value.
+func SplitCSV(v string) []string { return splitCSV(v) }
+
+func splitCSV(v string) []string {
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
