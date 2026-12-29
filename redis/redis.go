@@ -23,6 +23,9 @@ type ClientOptions struct {
 	WriteTimeout    time.Duration
 	DB              int
 	PoolSize        int
+
+	// Dual write (single-Redis Phase 2). nil = off. Writes are replayed async on the secondary; reads stay on primary.
+	DualWrite *DualWriteConfig
 }
 
 var dummyHashMap = make(map[string]string)
@@ -30,11 +33,13 @@ var dummyHashMap = make(map[string]string)
 // Client struct holds connection to redis
 type Client struct {
 	conn *redis.Client
+	dw   *dualWriter
 }
 
 // Clientv2 struct holds pool connection to redis using radix dep
 type Clientv2 struct {
 	pool *radix.Pool
+	dw   *dualWriter
 }
 
 // NewClient method will return a pointer to new client object
@@ -54,6 +59,10 @@ func NewClient(opts *ClientOptions) *Client {
 		PoolSize:        poolSize,
 	})
 	var client = &Client{conn: redisClient}
+	if dw := newDualWriter(opts.DualWrite); dw != nil {
+		client.dw = dw
+		redisClient.AddHook(dw) // covers every client method AND raw GetConn() usage
+	}
 	return client
 }
 
@@ -73,7 +82,7 @@ func NewV2Client(opts *ClientOptions) *Clientv2 {
 	}
 
 	rclient, _ := radix.NewPool("tcp", opts.Host+":"+opts.Port, poolSize, radix.PoolConnFunc(customConnFunc))
-	var client = &Clientv2{pool: rclient}
+	var client = &Clientv2{pool: rclient, dw: newDualWriter(opts.DualWrite)}
 	return client
 }
 
@@ -154,6 +163,7 @@ func (c *Clientv2) HIncrBy(key, field string, inc int64) {
 	if c.pool != nil {
 		val := strconv.Itoa(int(inc))
 		c.pool.Do(radix.Cmd(nil, "HINCRBY", key, field, val))
+		c.dualWrite("HINCRBY", key, field, val)
 	}
 }
 
@@ -162,6 +172,7 @@ func (c *Clientv2) HIncrByFloat(key, field string, inc float64) {
 	if c.pool != nil {
 		val := fmt.Sprintf("%f", inc)
 		c.pool.Do(radix.Cmd(nil, "HINCRBYFLOAT", key, field, val))
+		c.dualWrite("HINCRBYFLOAT", key, field, val)
 	}
 }
 
@@ -187,6 +198,7 @@ func (c *Clientv2) SRem(key, member string) int {
 	var count int
 	if c.pool != nil {
 		c.pool.Do(radix.Cmd(&count, "SREM", key, member))
+		c.dualWrite("SREM", key, member)
 	}
 	return count
 }
@@ -205,6 +217,7 @@ func (c *Clientv2) SAdd(key, field string) int {
 	var success int
 	if c.pool != nil {
 		c.pool.Do(radix.Cmd(&success, "SADD", key, field))
+		c.dualWrite("SADD", key, field)
 	}
 	return success
 }
@@ -219,6 +232,7 @@ func (c *Clientv2) SRandMember(key string) string {
 
 // Close method closes the redis connection
 func (c *Client) Close() {
+	c.dw.close()
 	if c.conn != nil {
 		c.conn.Close()
 	}
@@ -226,7 +240,20 @@ func (c *Client) Close() {
 
 // Close method closes the redis connection
 func (c *Clientv2) Close() {
+	c.dw.close()
 	if c.pool != nil {
 		c.pool.Close()
+	}
+}
+
+// DualWriteStats returns dual-write counters (zero if disabled).
+func (c *Client) DualWriteStats() DualWriteStats { return c.dw.stats() }
+
+// DualWriteStats returns dual-write counters (zero if disabled).
+func (c *Clientv2) DualWriteStats() DualWriteStats { return c.dw.stats() }
+
+func (c *Clientv2) dualWrite(args ...interface{}) {
+	if c.dw != nil {
+		c.dw.mirror(args)
 	}
 }
