@@ -90,7 +90,9 @@ func redisTimeout(def time.Duration) time.Duration {
 
 // newRedisBackend builds a plain (non-Sentinel) Redis client for cache use. Config fields win, else env:
 //
-//	CACHE_REDIS_URL (redis://:pass@host:6379[/db])  or  CACHE_REDIS_ADDR + CACHE_REDIS_PASSWORD
+//	CACHE_REDIS_SENTINELS (h1:26379,h2:26379,h3:26379) + CACHE_REDIS_SENTINEL_MASTER (default mymaster) +
+//	  CACHE_REDIS_SENTINEL_PASSWORD: Sentinel mode, the URL/ADDR host is then ignored (password/DB still used)
+//	CACHE_REDIS_URL (redis://:pass@host:6379[/db])  or  CACHE_REDIS_ADDR + CACHE_REDIS_PASSWORD   (direct)
 //	CACHE_REDIS_DB (default DB; Config.RedisDB per instance wins), CACHE_REDIS_TIMEOUT_MS (default 20)
 //
 // Returns nil if nothing usable is configured.
@@ -100,6 +102,14 @@ func newRedisBackend(opts *Config, timeout time.Duration) *redis.Client {
 			return a
 		}
 		return os.Getenv(envName)
+	}
+	sentinels := opts.RedisSentinels
+	if len(sentinels) == 0 {
+		for _, p := range strings.Split(os.Getenv("CACHE_REDIS_SENTINELS"), ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				sentinels = append(sentinels, p)
+			}
+		}
 	}
 	url := pick(opts.RedisURL, "CACHE_REDIS_URL")
 	password := pick(opts.RedisPassword, "CACHE_REDIS_PASSWORD")
@@ -118,7 +128,7 @@ func newRedisBackend(opts *Config, timeout time.Duration) *redis.Client {
 	} else {
 		addr = pick(opts.RedisAddr, "CACHE_REDIS_ADDR")
 	}
-	if addr == "" {
+	if addr == "" && len(sentinels) == 0 {
 		return nil
 	}
 	if opts.RedisDB != nil {
@@ -127,6 +137,25 @@ func newRedisBackend(opts *Config, timeout time.Duration) *redis.Client {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			db = n
 		}
+	}
+	if len(sentinels) > 0 {
+		master := pick(opts.RedisMaster, "CACHE_REDIS_SENTINEL_MASTER")
+		if master == "" {
+			master = "mymaster"
+		}
+		return redis.NewFailoverClient(&redis.FailoverOptions{
+			MasterName:       master,
+			SentinelAddrs:    sentinels,
+			SentinelPassword: pick(opts.RedisSentinelPassword, "CACHE_REDIS_SENTINEL_PASSWORD"),
+			Password:         password,
+			DB:               db,
+			MaxRetries:       -1,
+			DialTimeout:      timeout,
+			ReadTimeout:      timeout,
+			WriteTimeout:     timeout,
+			PoolTimeout:      timeout,
+			PoolSize:         64,
+		})
 	}
 	return redis.NewClient(&redis.Options{
 		Addr:         addr,

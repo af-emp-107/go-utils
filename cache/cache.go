@@ -34,6 +34,11 @@ type Config struct {
 	RedisDB       *int   // overrides DB in URL/env (cl1 layout: cache-1 -> 3, memcache-2 -> 7, memcache-3 -> 9)
 	RedisPassword string
 	RedisAddr     string // host:port when no URL
+	// Sentinel (Redis HA). Empty = direct (RedisURL/RedisAddr). Falls back to CACHE_REDIS_SENTINELS (csv),
+	// CACHE_REDIS_SENTINEL_MASTER (default mymaster), CACHE_REDIS_SENTINEL_PASSWORD.
+	RedisSentinels        []string
+	RedisMaster           string
+	RedisSentinelPassword string
 }
 
 type MultiClient struct {
